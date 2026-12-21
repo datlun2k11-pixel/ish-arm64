@@ -15,6 +15,10 @@
 #include "fs/devices.h"
 #include "fs/real.h"
 
+@interface ISHShellExecutor ()
++ (void)noteEvent:(NSString *)fmt, ... NS_FORMAT_FUNCTION(1, 2);
+@end
+
 #pragma mark - Result Implementation
 
 @interface ISHShellExecutionResult ()
