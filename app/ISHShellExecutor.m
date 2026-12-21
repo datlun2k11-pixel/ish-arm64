@@ -9,6 +9,11 @@
 #import "AppDelegate.h"
 #import "LinuxInterop.h"
 
+#if !ISH_LINUX
+#import <util.h>
+#import <termios.h>
+#endif
+
 #include "kernel/init.h"
 #include "kernel/calls.h"
 #include "kernel/task.h"
@@ -39,6 +44,9 @@
     int _stdoutPipe[2];
     int _stderrPipe[2];
 }
+/// Master end of the stdout PTY (line-buffered guest output); -1 when the
+/// pipe fallback is in use.
+@property (nonatomic) int ptyMaster;
 @property (nonatomic) int guestPid;
 @property (nonatomic) NSDate *startTime;
 @property (nonatomic, copy) ISHShellLineCallback lineCallback;
@@ -78,6 +86,7 @@
         _stdoutPipe[1] = -1;
         _stderrPipe[0] = -1;
         _stderrPipe[1] = -1;
+        _ptyMaster = -1;
         _result = [[ISHShellExecutionResult alloc] init];
         _result.error = ISHShellExecutorErrorNone;
     }
@@ -91,6 +100,8 @@
     if (_stderrPipe[1] >= 0) close(_stderrPipe[1]);
     _stdoutPipe[0] = _stdoutPipe[1] = -1;
     _stderrPipe[0] = _stderrPipe[1] = -1;
+    if (_ptyMaster >= 0) close(_ptyMaster);
+    _ptyMaster = -1;
 }
 
 - (void)dealloc {
@@ -206,6 +217,27 @@ static NSMutableArray<NSString *> *_recentEvents;
     fcntl([ctx stderrPipe][0], F_SETFL, O_NONBLOCK);
 
 #if !ISH_LINUX
+    // Prefer a PTY for stdout: a tty makes guest libc line-buffer, so
+    // long-running commands stream output live; a pipe gets ~4KB stdio
+    // buffering and only dumps everything at exit. Raw mode keeps 
+ as-is
+    // (no ECHO, no ONLCR \r translation). Falls back to the pipe.
+    BOOL usePty = NO;
+    int pty_master = -1, pty_slave = -1;
+    if (openpty(&pty_master, &pty_slave, NULL, NULL, NULL) == 0) {
+        struct termios tio;
+        if (tcgetattr(pty_slave, &tio) == 0) {
+            cfmakeraw(&tio);
+            tcsetattr(pty_slave, TCSANOW, &tio);
+        }
+        fcntl(pty_master, F_SETFL, O_NONBLOCK);
+        ctx.ptyMaster = pty_master;
+        usePty = YES;
+        close([ctx stdoutPipe][0]);
+        close([ctx stdoutPipe][1]);
+        [ctx stdoutPipe][0] = [ctx stdoutPipe][1] = -1;
+    }
+
     struct task *saved_current = current;
 
     // Create new process
@@ -227,11 +259,16 @@ static NSMutableArray<NSString *> *_recentEvents;
         task->files->files[0] = stdin_fd;
     }
 
-    // Setup stdout to pipe
+    // Setup stdout to the PTY slave (or the pipe fallback)
     struct fd *stdout_fd = adhoc_fd_create(&realfs_fdops);
     if (stdout_fd) {
-        stdout_fd->real_fd = dup([ctx stdoutPipe][1]);
+        stdout_fd->real_fd = usePty ? dup(pty_slave) : dup([ctx stdoutPipe][1]);
         task->files->files[1] = stdout_fd;
+    }
+    if (usePty) {
+        // The guest owns its dup now; drop the parent's slave end so the
+        // master reader sees EOF when the process exits.
+        close(pty_slave);
     }
 
     // Setup stderr to pipe
@@ -331,7 +368,8 @@ static NSMutableArray<NSString *> *_recentEvents;
     // Start reader threads (armed before they run: a reader may finish and
     // decrement before the second one starts).
     ctx.pendingReaders = 2;
-    [self startReaderForPipe:[ctx stdoutPipe][0] context:ctx isStdErr:NO];
+    [self startReaderForPipe:(usePty ? ctx.ptyMaster : [ctx stdoutPipe][0])
+                     context:ctx isStdErr:NO];
     [self startReaderForPipe:[ctx stderrPipe][0] context:ctx isStdErr:YES];
 
     return ctx.guestPid;
