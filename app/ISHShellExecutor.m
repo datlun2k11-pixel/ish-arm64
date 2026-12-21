@@ -219,9 +219,8 @@ static NSMutableArray<NSString *> *_recentEvents;
 #if !ISH_LINUX
     // Prefer a PTY for stdout: a tty makes guest libc line-buffer, so
     // long-running commands stream output live; a pipe gets ~4KB stdio
-    // buffering and only dumps everything at exit. Raw mode keeps 
- as-is
-    // (no ECHO, no ONLCR \r translation). Falls back to the pipe.
+    // buffering and only dumps everything at exit. Raw mode keeps LF as-is
+    // (no ECHO, no ONLCR CR translation). Falls back to the pipe.
     BOOL usePty = NO;
     int pty_master = -1, pty_slave = -1;
     if (openpty(&pty_master, &pty_slave, NULL, NULL, NULL) == 0) {
