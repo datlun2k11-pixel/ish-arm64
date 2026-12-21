@@ -79,7 +79,8 @@ typedef void (^ISHShellCompletionCallback)(ISHShellExecutionResult *result);
 /// @return Execution result
 + (ISHShellExecutionResult *)executeCommandSync:(NSString *)command
                                         timeout:(NSTimeInterval)timeout
-                                   lineCallback:(nullable ISHShellLineCallback)lineCallback;
+                                   lineCallback:(nullable ISHShellLineCallback)lineCallback
+                                        onStart:(nullable void(^)(int pid))onStart;
 
 /// Kill a running process
 /// @param pid Guest process PID (returned from execute methods)

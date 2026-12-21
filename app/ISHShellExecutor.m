@@ -44,9 +44,15 @@
 @property (nonatomic) dispatch_semaphore_t waitSemaphore;
 @property (nonatomic) ISHShellExecutionResult *result;
 @property (atomic) BOOL isCompleted;
+/// Outstanding pipe readers; completion fires when both drained (or on the
+/// safety timeout), so fast commands never lose their tail output.
+@property (atomic) NSInteger pendingReaders;
+@property (nonatomic, copy) void (^finalizeBlock)(void);
 
 - (int *)stdoutPipe;
 - (int *)stderrPipe;
+- (void)readerDidFinish;
+- (void)finalize;
 
 @end
 
@@ -85,6 +91,35 @@
 
 - (void)dealloc {
     [self cleanup];
+}
+
+- (void)readerDidFinish {
+    BOOL last = NO;
+    @synchronized(self) {
+        self.pendingReaders -= 1;
+        last = (self.pendingReaders <= 0);
+    }
+    if (last && self.isCompleted) {
+        [self finalize];
+    }
+}
+
+/// Snapshot output once the readers are done (or the safety timeout fired),
+/// then deliver completion exactly once. The block is armed by
+/// processDidExit; this runs at most once.
+- (void)finalize {
+    void (^block)(void) = nil;
+    @synchronized(self) {
+        if (self.finalizeBlock == nil) {
+            return;
+        }
+        block = self.finalizeBlock;
+        self.finalizeBlock = nil;
+    }
+    self.result.output = [self.stdoutBuffer copy];
+    self.result.errorOutput = [self.stderrBuffer copy];
+    [self cleanup];
+    if (block) { block(); }
 }
 
 @end
@@ -254,7 +289,9 @@ static dispatch_once_t _onceToken;
         _activeExecutions[@(ctx.guestPid)] = ctx;
     }
 
-    // Start reader threads
+    // Start reader threads (armed before they run: a reader may finish and
+    // decrement before the second one starts).
+    ctx.pendingReaders = 2;
     [self startReaderForPipe:[ctx stdoutPipe][0] context:ctx isStdErr:NO];
     [self startReaderForPipe:[ctx stderrPipe][0] context:ctx isStdErr:YES];
 
@@ -268,7 +305,8 @@ static dispatch_once_t _onceToken;
 
 + (ISHShellExecutionResult *)executeCommandSync:(NSString *)command
                                         timeout:(NSTimeInterval)timeout
-                                   lineCallback:(ISHShellLineCallback)lineCallback {
+                                   lineCallback:(ISHShellLineCallback)lineCallback
+                                        onStart:(void(^)(int pid))onStart {
 
     ISHShellExecutionContext *ctx = [[ISHShellExecutionContext alloc] init];
     ctx.lineCallback = lineCallback;
@@ -290,6 +328,10 @@ static dispatch_once_t _onceToken;
         result.error = (ISHShellExecutorError)pid;
         result.exitCode = -1;
         return result;
+    }
+
+    if (onStart) {
+        onStart(pid);
     }
 
     // Wait for completion or timeout
@@ -340,29 +382,30 @@ static dispatch_once_t _onceToken;
     if (ctx.isCompleted) return;
     ctx.isCompleted = YES;
 
-    // Finalize result
     ctx.result.exitCode = exitCode;
     ctx.result.duration = -[ctx.startTime timeIntervalSinceNow];
-    ctx.result.output = [ctx.stdoutBuffer copy];
-    ctx.result.errorOutput = [ctx.stderrBuffer copy];
 
-    // Give readers a moment to flush remaining data
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
-                   dispatch_get_main_queue(), ^{
-        [ctx cleanup];
-
-        // Call completion callback
+    // Completion waits for the pipe readers to drain (fast commands write
+    // their whole output microseconds before exiting; snapshotting earlier
+    // lost it) and fires exactly once. The 2s dispatch_after is a safety
+    // net for a reader stuck past EOF.
+    ctx.finalizeBlock = ^{
         if (ctx.completion) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 ctx.completion(ctx.result);
             });
         }
-
-        // Signal semaphore for sync execution
         if (ctx.waitSemaphore) {
             dispatch_semaphore_signal(ctx.waitSemaphore);
         }
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        [ctx finalize];
     });
+    if (ctx.pendingReaders <= 0) {
+        [ctx finalize];
+    }
 }
 
 #pragma mark - Pipe Reading
@@ -378,10 +421,15 @@ static dispatch_once_t _onceToken;
     NSMutableString *lineBuffer = [NSMutableString string];
     NSMutableString *outputBuffer = isStdErr ? ctx.stderrBuffer : ctx.stdoutBuffer;
 
-    while (!ctx.isCompleted) {
+    // EAGAIN polls after completion are capped so a reader cannot spin or
+    // exit before draining data the child wrote right before exiting.
+    int completedPolls = 0;
+
+    while (YES) {
         ssize_t bytesRead = read(fd, buffer, sizeof(buffer) - 1);
 
         if (bytesRead > 0) {
+            completedPolls = 0;
             buffer[bytesRead] = '\0';
             NSString *chunk = [[NSString alloc] initWithBytes:buffer
                                                        length:bytesRead
@@ -404,14 +452,15 @@ static dispatch_once_t _onceToken;
         } else if (bytesRead == 0) {
             // EOF - pipe closed
             break;
-        } else {
-            // Error or would block
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                usleep(10000); // 10ms
-                continue;
-            } else {
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            // Keep draining after completion: the write end closes when the
+            // child dies, so EOF arrives shortly; give it up to ~300ms.
+            if (ctx.isCompleted && ++completedPolls > 30) {
                 break;
             }
+            usleep(10000); // 10ms
+        } else {
+            break;
         }
     }
 
@@ -427,6 +476,8 @@ static dispatch_once_t _onceToken;
             });
         }
     }
+
+    [ctx readerDidFinish];
 }
 
 + (void)processLines:(NSMutableString *)lineBuffer
