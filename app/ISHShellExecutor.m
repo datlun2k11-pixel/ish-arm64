@@ -116,6 +116,8 @@
         block = self.finalizeBlock;
         self.finalizeBlock = nil;
     }
+    [ISHShellExecutor noteEvent:@"finalize pid=%d out=%lu err=%lu", self.result.pid,
+        (unsigned long)self.stdoutBuffer.length, (unsigned long)self.stderrBuffer.length];
     self.result.output = [self.stdoutBuffer copy];
     self.result.errorOutput = [self.stderrBuffer copy];
     [self cleanup];
@@ -132,8 +134,25 @@ static NSMutableDictionary<NSNumber *, ISHShellExecutionContext *> *_activeExecu
 static dispatch_queue_t _readerQueue;
 static dispatch_once_t _onceToken;
 
+// Diagnostic ring buffer of executor lifecycle events (see +recentEvents).
+static NSMutableArray<NSString *> *_recentEvents;
+
++ (void)noteEvent:(NSString *)fmt, ... NS_FORMAT_FUNCTION(1, 2) {
+    va_list args;
+    va_start(args, fmt);
+    NSString *line = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    NSLog(@"[yoa-exec] %@", line);
+    @synchronized(_recentEvents) {
+        [_recentEvents addObject:[NSString stringWithFormat:@"@%.2f %@",
+            [[NSDate date] timeIntervalSince1970], line]];
+        while (_recentEvents.count > 64) [_recentEvents removeObjectAtIndex:0];
+    }
+}
+
 + (void)initialize {
     if (self == [ISHShellExecutor class]) {
+        _recentEvents = [NSMutableArray array];
         _activeExecutions = [NSMutableDictionary dictionary];
         dispatch_once(&_onceToken, ^{
             _readerQueue = dispatch_queue_create("com.ish.shellexecutor.reader",
@@ -186,6 +205,7 @@ static dispatch_once_t _onceToken;
     struct task *saved_current = current;
 
     // Create new process
+    [ISHShellExecutor noteEvent:@"spawn-start cmd=%@", executable];
     int err = become_new_init_child();
     if (err < 0) {
         current = saved_current;
@@ -278,11 +298,26 @@ static dispatch_once_t _onceToken;
         return ISHShellExecutorErrorExecFailed;
     }
 
-    // Get guest PID and start task
+    // Get guest PID and start task. task_start spawns the host thread for
+    // the guest process; it fails under host thread pressure, leaving a task
+    // that would exist but never run (and never exit) - destroy it and
+    // report, mirroring kernel/fork.c.
     ctx.guestPid = task->pid;
     ctx.result.pid = ctx.guestPid;
-    task_start(task);
+    int start_err = task_start(task);
     current = saved_current;
+    if (start_err < 0) {
+        lock(&pids_lock);
+        task_destroy(task);
+        unlock(&pids_lock);
+        [ctx cleanup];
+        @synchronized(_activeExecutions) {
+            [_activeExecutions removeObjectForKey:@(ctx.guestPid)];
+        }
+        [ISHShellExecutor noteEvent:@"spawn-failed pid=%d start_err=%d (host thread pressure?)", ctx.guestPid, start_err];
+        return ISHShellExecutorErrorProcessCreationFailed;
+    }
+    [ISHShellExecutor noteEvent:@"spawn-ok pid=%d cmd=%@", ctx.guestPid, executable];
 
     // Register context
     @synchronized(_activeExecutions) {
@@ -315,12 +350,34 @@ static dispatch_once_t _onceToken;
 
     __block ISHShellExecutionResult *result = nil;
 
-    int pid = [self executeCommand:command
+    // Spawn on its own queue: do_execve/task_start take kernel locks, and a
+    // wedged guest (see kernel/freeze_watch.h) would block this call forever.
+    // Bail out after 10s with a clear error instead of hanging the caller;
+    // the spawn attempt itself keeps running in the background.
+    __block int pid = -1;
+    dispatch_semaphore_t spawnSem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        pid = [self executeCommand:command
                       lineCallback:lineCallback
                         completion:^(ISHShellExecutionResult *execResult) {
-        result = execResult;
-        dispatch_semaphore_signal(ctx.waitSemaphore);
-    }];
+            result = execResult;
+            dispatch_semaphore_signal(ctx.waitSemaphore);
+        }];
+        dispatch_semaphore_signal(spawnSem);
+    });
+
+    if (dispatch_semaphore_wait(spawnSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC))) != 0) {
+        [ISHShellExecutor noteEvent:@"spawn-stuck cmd=%@ (guest kernel not responding)", command];
+        result = [[ISHShellExecutionResult alloc] init];
+        result.error = ISHShellExecutorErrorProcessCreationFailed;
+        result.exitCode = -1;
+        result.output = @"";
+        result.errorOutput = @"guest kernel not responding: command never started";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (onStart) onStart(-1);
+        });
+        return result;
+    }
 
     if (pid < 0) {
         // Execution failed
@@ -343,6 +400,7 @@ static dispatch_once_t _onceToken;
 
     if (waitResult != 0) {
         // Timeout - kill the process
+        [ISHShellExecutor noteEvent:@"sync-timeout pid=%d after %.0fs", pid, timeout];
         [self killProcess:pid withSignal:SIGKILL_];
         result = [[ISHShellExecutionResult alloc] init];
         result.error = ISHShellExecutorErrorTimeout;
@@ -361,9 +419,16 @@ static dispatch_once_t _onceToken;
     struct task *task = pid_get_task((dword_t)pid);
     if (task) {
         send_signal(task, signal, info);
+        [ISHShellExecutor noteEvent:@"kill pid=%d signal=%d", pid, signal];
     }
     unlock(&pids_lock);
     return task != NULL;
+}
+
++ (NSArray<NSString *> *)recentEvents {
+    @synchronized(_recentEvents) {
+        return [_recentEvents copy];
+    }
 }
 
 #pragma mark - Process Exit Handling
@@ -381,6 +446,7 @@ static dispatch_once_t _onceToken;
 
     if (ctx.isCompleted) return;
     ctx.isCompleted = YES;
+    [ISHShellExecutor noteEvent:@"exit pid=%d code=%d", pid, exitCode];
 
     ctx.result.exitCode = exitCode;
     ctx.result.duration = -[ctx.startTime timeIntervalSinceNow];

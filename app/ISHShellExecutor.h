@@ -88,6 +88,10 @@ typedef void (^ISHShellCompletionCallback)(ISHShellExecutionResult *result);
 /// @return YES if process was found and signaled
 + (BOOL)killProcess:(int)pid withSignal:(int)signal;
 
+/// Last ~64 executor lifecycle events (spawn, exit, finalize, timeout) for
+/// on-device diagnostics; oldest first.
++ (NSArray<NSString *> *)recentEvents;
+
 @end
 
 NS_ASSUME_NONNULL_END
